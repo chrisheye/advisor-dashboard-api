@@ -289,12 +289,419 @@ def get_current_client(request: Request, response: Response):
 def root():
     return {"message": "advisor backend is running"}
 
+# Decision Style advisor content is server-side only. Keep other assessment types unchanged.
+DECISION_STYLE_TOOL = "financial_decision_style_assessment"
+DECISION_STYLE_ADVISOR_GUIDANCE = {'Intellectual engagement': {'advisor': 'The client enjoys intellectual challenges.',
+                             'coaching': 'The client enjoys intellectual challenges. Use substantive '
+                                         'comparisons and invite scrutiny of assumptions; check whether '
+                                         'further analysis would actually change the decision.',
+                             'avoid': 'Do not equate enjoyment of complexity with financial knowledge or '
+                                      'ability.',
+                             'starter': 'Would you like to explore the assumptions behind these options?'},
+ 'Selective engagement with complexity': {'advisor': 'The client prefers to engage with complexity when it '
+                                                     'serves a purpose.',
+                                          'coaching': 'Establish the practical stakes before introducing '
+                                                      'technical material. Explain which details affect the '
+                                                      "client's decision and offer additional depth on "
+                                                      'request.',
+                                          'avoid': 'Do not introduce complexity merely for its own sake.',
+                                          'starter': 'Here is why this decision matters. Which details would '
+                                                     'be useful?'},
+ 'Keeping discussions engaging': {'advisor': 'The client reports losing interest in complex problems.',
+                                  'coaching': 'Connect analysis to concrete client goals. Check engagement '
+                                              'periodically and divide lengthy discussions into shorter '
+                                              'sessions without omitting material risks.',
+                                  'avoid': 'Avoid lengthy, unfocused explanations.',
+                                  'starter': 'What outcome matters most to you here?'},
+ 'Managing complexity': {'advisor': 'The client prefers to avoid complex problems.',
+                         'coaching': 'Use a staged decision process and offer assistance with preparation. '
+                                     'Confirm understanding of essential tradeoffs rather than assuming low '
+                                     'financial ability.',
+                         'avoid': 'Do not infer low ability or oversimplify material issues.',
+                         'starter': 'Could we work through this one decision at a time?'},
+ 'Information organization': {'advisor': 'The client does not endorse sensitivity to clutter.',
+                              'coaching': 'Do not spend meeting time reorganizing material solely on the '
+                                          'basis of this response. Maintain a clear agenda and verify that '
+                                          'material information has been considered.',
+                              'avoid': 'Do not assume the client welcomes disorganized information.',
+                              'starter': 'What format would be most useful?'},
+ 'Sensitivity to cognitive clutter': {'advisor': 'Cognitive clutter may interfere with the client’s '
+                                                 'thinking.',
+                                      'coaching': 'Organize materials by decision rather than document type. '
+                                                  'Highlight the key tradeoffs first and make supporting '
+                                                  'analysis available separately.',
+                                      'avoid': 'Do not equate clarity with reduced intellectual depth.',
+                                      'starter': 'Let’s separate the essential issues from the background '
+                                                 'details.'},
+ 'Comfort with complexity': {'advisor': 'The client does not endorse increasing worry with complexity.',
+                             'coaching': 'Explore interdependencies directly without adding reassurance the '
+                                         'client has not requested. Verify understanding and explicitly '
+                                         'review material assumptions and safeguards.',
+                             'avoid': 'Do not assume the client is immune to anxiety.',
+                             'starter': 'Which part of this decision should we examine first?'},
+ 'Worry about mistakes': {'advisor': 'The client reports complexity-related worry about errors.',
+                          'coaching': 'Ask which potential error worries the client most. Explain the actual '
+                                      'consequences and available protections, then agree on a manageable '
+                                      'decision sequence.',
+                          'avoid': 'Avoid dismissing concerns or offering false reassurance.',
+                          'starter': 'Which potential mistake concerns you most?'},
+ 'Big-picture explanations': {'advisor': 'The client prefers contextual understanding.',
+                              'coaching': 'Start meetings with the objective and a short map of the '
+                                          'decision. Connect each calculation or document to that objective '
+                                          'before expanding into detail.',
+                              'avoid': 'Avoid starting with disconnected technical details.',
+                              'starter': 'Here is the overall objective. Does that fit what you have in '
+                                         'mind?'},
+ 'Step-by-step explanations': {'advisor': 'The client prefers sequential problem-solving.',
+                               'coaching': 'Sequence interdependent decisions explicitly. Pause after each '
+                                           'component to confirm understanding and explain how it affects '
+                                           'subsequent choices.',
+                               'avoid': 'Avoid introducing all issues simultaneously.',
+                               'starter': 'Shall we work through the first issue before moving to the next?'},
+ 'Independent examination': {'advisor': 'The client prefers independent examination of evidence.',
+                             'coaching': 'Provide source assumptions, calculation methods and limitations '
+                                         'before asking for a decision. Allow time for independent review '
+                                         'and respond to substantive questions.',
+                             'avoid': 'Avoid substituting unsupported conclusions for evidence.',
+                             'starter': 'Would you like to review the calculations together or '
+                                        'independently?'},
+ 'Guided comparisons': {'advisor': 'The client prefers guided evaluation.',
+                        'coaching': 'Present a consistent side-by-side comparison of viable options and '
+                                    "material drawbacks. Confirm the client's priorities before recommending "
+                                    'a course of action.',
+                        'avoid': 'Do not confuse a preference for guidance with delegated authority.',
+                        'starter': 'Would a comparison of the choices and their consequences help?'},
+ 'Choosing among alternatives': {'advisor': 'The client does not endorse difficulty choosing among '
+                                            'alternatives.',
+                                 'coaching': 'Allow the client to explore options without unnecessary '
+                                             'narrowing. Check that the preferred option meets agreed '
+                                             'criteria and that material disadvantages have been considered.',
+                                 'avoid': 'Do not assume quick choices are always well considered.',
+                                 'starter': 'Which alternative best fits your priorities?'},
+ 'Difficulty choosing': {'advisor': 'The client reports difficulty selecting among viable alternatives.',
+                         'coaching': "Establish the client's decision criteria before comparing "
+                                     'alternatives. Remove unsuitable options with an explanation and '
+                                     'explore the tradeoffs among the remaining choices without pressure.',
+                         'avoid': 'Avoid adding unnecessary choices or pressuring a premature decision.',
+                         'starter': 'What are the two or three criteria that matter most?'},
+ 'Comfort with uncertainty': {'advisor': 'The client reports relatively little difficulty deciding under '
+                                         'uncertainty.',
+                              'coaching': 'Discuss uncertainty openly without unnecessary reassurance. Agree '
+                                          'on material assumptions, acceptable downside scenarios and review '
+                                          'triggers; do not equate uncertainty tolerance with willingness to '
+                                          'accept investment losses.',
+                              'avoid': 'Do not infer high risk tolerance.',
+                              'starter': 'Which uncertain outcomes are most important to consider?'},
+ 'Difficulty with uncertainty': {'advisor': 'Uncertainty may interfere with the client’s decision-making.',
+                                 'coaching': 'Identify the specific uncertainty impeding the decision. '
+                                             'Compare a small set of plausible scenarios, explain what can '
+                                             'be controlled and agree on what would justify moving forward.',
+                                 'avoid': 'Avoid false precision or promises of certainty.',
+                                 'starter': 'What would you need to feel comfortable deciding despite '
+                                            'uncertainty?'},
+ 'Contingency planning preference': {'advisor': 'The client does not endorse contingency planning as a '
+                                                'source of comfort.',
+                                     'coaching': 'Ask what actually helps the client manage uncertainty. '
+                                                 'Cover material backup arrangements without turning the '
+                                                 'meeting into an exhaustive scenario exercise.',
+                                     'avoid': 'Do not omit important contingencies.',
+                                     'starter': 'Would a brief discussion of backup options be useful?'},
+ 'Contingency planning': {'advisor': 'Contingency planning may facilitate the client’s decisions.',
+                          'coaching': 'Pair each material uncertainty with a feasible response and a trigger '
+                                      'for reviewing the plan. Check that proposed contingencies are '
+                                      'realistic and affordable.',
+                          'avoid': 'Avoid an overwhelming number of adverse scenarios.',
+                          'starter': 'If things turn out differently, what could we do then?'},
+ 'Balancing action and delay': {'advisor': 'The client does not endorse prioritizing anticipated regret over '
+                                           'delay.',
+                                'coaching': 'Discuss costs and benefits of both action and inaction, '
+                                            'including deadlines and reversibility. Confirm that the client '
+                                            'has considered material downside risks before acting.',
+                                'avoid': 'Do not infer that the client never hesitates.',
+                                'starter': 'What would happen if you decided now versus later?'},
+ 'Concern about regret': {'advisor': 'Anticipated regret may contribute to hesitation.',
+                          'coaching': 'Explore the regret the client fears and quantify the consequences of '
+                                      'delay when possible. Offer reversible steps and a mutually agreed '
+                                      'review date rather than artificial urgency.',
+                          'avoid': 'Avoid using fear or artificial urgency.',
+                          'starter': 'What might be the consequences of not making this decision?'},
+ 'Independent decision authority': {'advisor': 'The client prefers independent decision authority.',
+                                    'coaching': 'Offer evidence and professional judgment as resources for '
+                                                "the client's own decision. Ask permission before making "
+                                                'recommendations and check that material risks are '
+                                                'understood.',
+                                    'avoid': 'Do not assume independence means no support is needed.',
+                                    'starter': 'What information would help you reach your own conclusion?'},
+ 'Advice with decision authority': {'advisor': 'The client values professional guidance while retaining '
+                                               'authority.',
+                                    'coaching': 'Give a clear, reasoned recommendation, explain alternatives '
+                                                'and limitations, and invite the client to articulate their '
+                                                'own conclusion without pressure.',
+                                    'avoid': 'Avoid treating advice as a directive.',
+                                    'starter': 'I can explain my recommendation and the alternatives; the '
+                                               'choice remains yours.'},
+ 'Shared decisions': {'advisor': 'The client prefers shared decision-making.',
+                      'coaching': 'With permission, involve the chosen participant and give each person '
+                                  'space to express priorities. Clarify who has authority and how '
+                                  'disagreements will be addressed.',
+                      'avoid': 'Do not involve others without permission.',
+                      'starter': 'Who would you like involved in this discussion?'},
+ 'Delegated decision authority': {'advisor': 'The client expresses comfort with delegated authority.',
+                                  'coaching': 'Explore scope, informed consent, oversight and revocation '
+                                              'with the client. Distinguish a preference for help from '
+                                              'actual legal authority and avoid assuming diminished '
+                                              'capacity.',
+                                  'avoid': 'Do not infer incapacity or permission to delegate.',
+                                  'starter': 'What authority would you be comfortable delegating, and what '
+                                             'safeguards would you want?'},
+ 'Independent reflection': {'advisor': 'The client does not endorse discussion as a way to clarify thinking.',
+                            'coaching': 'Offer written materials and time for independent reflection. Ask '
+                                        'how the client prefers to clarify questions rather than assuming a '
+                                        'discussion is unwelcome.',
+                            'avoid': 'Do not assume the client rejects all advice.',
+                            'starter': 'Would you prefer some time to think this through independently?'},
+ 'Collaborative thinking': {'advisor': 'The client reports benefiting from collaborative thinking.',
+                            'coaching': 'Use open-ended questions and reflective summaries to help the '
+                                        'client articulate priorities. Invite the client to explain their '
+                                        'reasoning before offering a recommendation.',
+                            'avoid': 'Do not equate collaboration with surrendering authority.',
+                            'starter': 'Would it help to talk through your thinking together?'},
+ 'Exploring delegation': {'advisor': 'The client does not endorse this particular delegation arrangement; '
+                                     'the reason is unclear.',
+                          'coaching': "Clarify the reason for the response using the client's stated "
+                                      'decision-authority preference. Explore boundaries and safeguards '
+                                      'without inferring resistance to all delegation.',
+                          'avoid': 'Do not assume disagreement means resistance to all delegation.',
+                          'starter': 'What would you want to manage yourself, and what might you want help '
+                                     'with?'},
+ 'Delegating while retaining control': {'advisor': 'The client is open to delegating responsibilities while '
+                                                   'retaining important authority.',
+                                        'coaching': 'Explore practical tasks that can be delegated with '
+                                                    'appropriate permissions and oversight. Document what '
+                                                    "remains under the client's control and review the "
+                                                    'arrangement periodically.',
+                                        'avoid': 'Avoid framing independence as doing everything alone.',
+                                        'starter': 'Which tasks could someone help with while you retain the '
+                                                   'decisions that matter?'},
+ 'Direct recommendations': {'advisor': 'The client does not endorse discomfort with directive advice.',
+                            'coaching': 'Offer a direct recommendation where appropriate, with its rationale '
+                                        'and material tradeoffs. Confirm informed agreement; absence of '
+                                        'discomfort is not permission to override the client.',
+                            'avoid': 'Do not interpret this as permission to pressure or override the '
+                                     'client.',
+                            'starter': 'Would you like me to explain my recommendation?'},
+ 'Sensitivity to directive advice': {'advisor': 'The client reports sensitivity to directive advice.',
+                                     'coaching': 'Ask permission before offering advice, use options and '
+                                                 'open questions, and distinguish professional '
+                                                 "recommendations from requirements. Preserve the client's "
+                                                 'ability to disagree.',
+                                     'avoid': 'Avoid pressure, unsolicited directives and framing one course '
+                                              'as the only acceptable choice.',
+                                     'starter': 'Would you like to explore the choices before deciding what '
+                                                'feels right for you?'},
+ 'Analytical decision-making': {'advisor': 'The client reports an analytical orientation.',
+                                'coaching': 'Provide relevant evidence and assumptions, then check whether '
+                                            'further analysis would change the decision. Agree on criteria '
+                                            'for completing the research stage.',
+                                'avoid': 'Avoid assuming research guarantees a sound decision.',
+                                'starter': 'What evidence would help you evaluate these options?'},
+ 'Reliance on intuition': {'advisor': 'The client reports predominantly intuitive decision-making, a '
+                                      'potential behavioral concern.',
+                           'coaching': 'Treat predominant reliance on intuition as a potential coaching '
+                                       "priority. Ask what evidence supports the client's instinct, compare "
+                                       'costs, risks and alternatives, and encourage independent review '
+                                       'before consequential or irreversible action.',
+                           'avoid': 'Avoid reinforcing excessive reliance on intuition or dismissing the '
+                                    'client’s experience.',
+                           'starter': 'What are your instincts telling you? Could we examine the costs, '
+                                      'risks and benefits before deciding?'},
+ 'Combining analysis and intuition': {'advisor': 'The client combines analytical and intuitive approaches.',
+                                      'coaching': "Invite the client's personal perspective, then explicitly "
+                                                  'test it against relevant evidence and material risks. Do '
+                                                  'not assume this self-reported balance ensures adequate '
+                                                  'analysis.',
+                                      'avoid': 'Avoid assuming that a balanced self-report guarantees '
+                                               'adequate analysis.',
+                                      'starter': 'How does the evidence fit with your experience and '
+                                                 'priorities?'},
+ 'Delaying decisions': {'advisor': 'The client reports a tendency to postpone decisions.',
+                        'coaching': 'Explore whether uncertainty, emotion, missing information or practical '
+                                    'barriers are driving delay. Establish the actual deadline and agree on '
+                                    'a manageable step rather than pressuring commitment.',
+                        'avoid': 'Avoid shaming, pressure or assuming the reason for delay.',
+                        'starter': 'What is making it difficult to address this decision now?'},
+ 'Concise reasoning': {'advisor': 'The client does not endorse a strong desire for detailed reasoning.',
+                       'coaching': 'Offer a concise rationale with material risks and assumptions, then '
+                                   'check understanding and offer supporting detail. Do not withhold '
+                                   'necessary information.',
+                       'avoid': 'Do not withhold material risks, assumptions or disclosures.',
+                       'starter': 'Would you prefer a brief explanation or more detail?'},
+ 'Understanding the rationale': {'advisor': 'The client values the rationale behind recommendations.',
+                                 'coaching': 'Explain the key assumptions and evidence, distinguish facts '
+                                             'from projections and show how meaningful changes would affect '
+                                             'the recommendation.',
+                                 'avoid': 'Avoid unsupported conclusions or unnecessary technical clutter.',
+                                 'starter': 'Let me explain the assumptions behind this recommendation.'},
+ 'Moving forward after decisions': {'advisor': 'The client does not endorse recurring post-decision doubt.',
+                                    'coaching': 'Agree on a review schedule and meaningful triggers. Focus '
+                                                'subsequent meetings on implementation unless circumstances '
+                                                'or evidence have changed.',
+                                    'avoid': 'Do not discourage legitimate reconsideration.',
+                                    'starter': 'What changes would warrant revisiting this decision?'},
+ 'Post-decision doubt': {'advisor': 'The client reports recurring post-decision doubt.',
+                         'coaching': "Document the client's rationale and agree on review triggers at the "
+                                     'time of the decision. When doubts arise, ask whether new evidence has '
+                                     'emerged before reopening the analysis.',
+                         'avoid': 'Avoid unnecessarily reopening decisions or dismissing new evidence.',
+                         'starter': 'Let’s record why we made this choice and what would justify revisiting '
+                                    'it.'},
+ 'Putting decisions into practice': {'advisor': 'There may be a gap between decision and implementation.',
+                                     'coaching': 'Identify the actual implementation barrier and agree on a '
+                                                 'responsible person, feasible next step and follow-up date. '
+                                                 'Avoid repeating analysis when the client has already '
+                                                 'decided.',
+                                     'avoid': 'Do not assume delayed implementation is procrastination.',
+                                     'starter': 'What could get in the way of taking the next step?'},
+ 'Timely follow-through': {'advisor': 'The client reports timely implementation.',
+                           'coaching': "Use the client's readiness to act to establish concrete "
+                                       'responsibilities and dates, while confirming that required checks '
+                                       'and informed consent are complete.',
+                           'avoid': 'Do not confuse speed with decision quality.',
+                           'starter': 'What is the next step you want to take?'},
+ 'Intellectual depth with clarity': {'advisor': 'The client enjoys complexity while reporting sensitivity to '
+                                                'cognitive clutter.',
+                                     'coaching': 'Preserve analytical depth while removing clutter. '
+                                                 'Structure the discussion around decision criteria and '
+                                                 'provide detailed supporting material separately; confirm '
+                                                 'what level of detail is useful.',
+                                     'avoid': 'Do not confuse simplification with clarity.',
+                                     'starter': 'Let’s explore the substantive tradeoffs, organized around '
+                                                'the key issues.'},
+ 'Managing uncertainty with contingency plans': {'advisor': 'Uncertainty may impede decisions; contingency '
+                                                            'planning is a self-reported facilitating '
+                                                            'strategy.',
+                                                 'coaching': 'Ask which uncertain outcomes prevent '
+                                                             'commitment. Develop a small number of '
+                                                             'realistic contingencies with explicit '
+                                                             'triggers, resources and limitations; check '
+                                                             'whether they improve readiness to decide.',
+                                                 'avoid': 'Avoid false certainty or overwhelming scenario '
+                                                          'lists.',
+                                                 'starter': 'If things turn out differently, what options '
+                                                            'would we have?'},
+ 'Autonomy through collaboration': {'advisor': 'The client benefits from collaboration but wants to remain '
+                                               'in charge and is sensitive to directive advice.',
+                                    'coaching': "Use reflective questions, invite the client's reasoning and "
+                                                'ask permission before offering recommendations. Confirm '
+                                                'that the final choice remains with the client.',
+                                    'avoid': 'Avoid confusing collaboration with surrendering decision '
+                                             'authority.',
+                                    'starter': 'What do you think about these alternatives? I can help you '
+                                               'evaluate them.'},
+ 'Delegation without loss of control': {'advisor': 'The client is open to practical assistance while '
+                                                   'sensitive to perceived external direction.',
+                                        'coaching': 'Frame assistance around preserving autonomy. Define '
+                                                    'task boundaries, oversight, consent and review '
+                                                    'arrangements rather than presenting delegation as '
+                                                    'surrendering control.',
+                                        'avoid': 'Avoid implying that receiving help means surrendering '
+                                                 'independence.',
+                                        'starter': 'Which tasks could we take off your plate while you '
+                                                   'retain control?'},
+ 'Anxiety, regret and hesitation': {'advisor': 'Emotional concerns and difficulty choosing may both '
+                                               'contribute to hesitation.',
+                                    'coaching': 'Explore the feared mistake and regret before adding more '
+                                                'analysis. Establish criteria, compare the risks of action '
+                                                'and inaction, and offer a manageable step without creating '
+                                                'pressure.',
+                                    'avoid': 'Avoid adding alternatives unnecessarily or using regret to '
+                                             'create urgency.',
+                                    'starter': 'What would make this choice feel manageable, and what '
+                                               'happens if we delay it?'},
+ 'Thorough analysis and post-decision doubt': {'advisor': 'The client values analysis yet reports recurring '
+                                                          'post-decision doubt.',
+                                               'coaching': 'Summarize the decision rationale in writing and '
+                                                           'agree on review criteria. When doubts arise, '
+                                                           'distinguish a changed assumption from a desire '
+                                                           'to repeat the same analysis.',
+                                               'avoid': 'Avoid reopening settled decisions without '
+                                                        'meaningful new information.',
+                                               'starter': 'What new information would cause us to reconsider '
+                                                          'this decision?'},
+ 'From decision to implementation': {'advisor': 'The principal difficulty may arise during implementation '
+                                                'rather than deliberation.',
+                                     'coaching': 'Confirm that the decision remains acceptable, then '
+                                                 'identify the practical obstacle. Establish ownership, a '
+                                                 'concrete next action and a follow-up date rather than '
+                                                 'restarting deliberation.',
+                                     'avoid': 'Do not assume lack of motivation or procrastination.',
+                                     'starter': 'What could help you take the next step?'}}
+
+_DECISION_STYLE_CLIENT_FINDING_KEYS = (
+    "type", "title", "client", "strategy", "id", "questions",
+    "response_strength", "priority", "qualifying_questions",
+)
+_DECISION_STYLE_SCORE_KEYS = (
+    "schema_version", "questionnaire_version", "interpretation_version",
+    "personalization_principles", "research_note",
+)
+
+
+def _decision_style_client_finding(finding):
+    if not isinstance(finding, dict):
+        return {}
+    return {key: finding[key] for key in _DECISION_STYLE_CLIENT_FINDING_KEYS if key in finding}
+
+
+def _decision_style_client_payloads(score, summary):
+    score = score if isinstance(score, dict) else {}
+    summary = summary if isinstance(summary, dict) else {}
+    client_score = {key: score[key] for key in _DECISION_STYLE_SCORE_KEYS if key in score}
+    for key in ("findings", "combined_findings"):
+        client_score[key] = [_decision_style_client_finding(f) for f in (score.get(key) or [])]
+    client_summary = {
+        "report_findings": [_decision_style_client_finding(f) for f in (summary.get("report_findings") or [])],
+        "talking_points": summary.get("talking_points") or [],
+    }
+    return client_score, client_summary
+
+
+def _decision_style_storage_payloads(score, summary):
+    # Match the client-side interpretation to the server-side coaching library.
+    # Ignore any advisor content supplied by the browser.
+    if not isinstance(score, dict) or not isinstance(summary, dict):
+        raise HTTPException(status_code=422, detail="Decision Style results required")
+    for payload, key in ((score, "findings"), (score, "combined_findings"), (summary, "report_findings")):
+        findings = payload.get(key)
+        if not isinstance(findings, list) or any(
+            not isinstance(f, dict) or not isinstance(f.get("title"), str)
+            or f["title"] not in DECISION_STYLE_ADVISOR_GUIDANCE for f in findings
+        ):
+            raise HTTPException(status_code=422, detail="Invalid Decision Style findings")
+    if not isinstance(summary.get("talking_points"), list):
+        raise HTTPException(status_code=422, detail="Invalid Decision Style talking points")
+    score, summary = _decision_style_client_payloads(score, summary)
+    for findings in (score["findings"], score["combined_findings"], summary["report_findings"]):
+        for finding in findings:
+            finding.update(DECISION_STYLE_ADVISOR_GUIDANCE[finding["title"]])
+    selected = summary["report_findings"]
+    summary["advisor_talking_points"] = [
+        {"title": f["title"], "tip": f["coaching"], "starter": f["starter"]} for f in selected
+    ]
+    summary["approaches_to_avoid"] = [f["avoid"] for f in selected]
+    return score, summary
+
+
 @app.post("/client-sessions")
 def create_client_session(
     payload: ClientSessionCreate,
     current_client: dict = Depends(get_current_client)
 ):
     session_id = str(uuid.uuid4())
+    score_payload = payload.score_payload
+    summary_payload = payload.summary_payload
+    if payload.tool_name == DECISION_STYLE_TOOL:
+        score_payload, summary_payload = _decision_style_storage_payloads(score_payload, summary_payload)
 
     with engine.begin() as conn:
         conn.execute(text("""
@@ -314,8 +721,8 @@ def create_client_session(
             "company_id": current_client["company_id"],
             "client_id": current_client["client_id"],
             "response_payload": Json(payload.response_payload),
-            "score_payload": Json(payload.score_payload) if payload.score_payload is not None else None,
-            "summary_payload": Json(payload.summary_payload) if payload.summary_payload is not None else None,
+            "score_payload": Json(score_payload) if score_payload is not None else None,
+            "summary_payload": Json(summary_payload) if summary_payload is not None else None,
             "status": "completed",
             "created_at": datetime.utcnow().isoformat()
         })
@@ -372,7 +779,13 @@ def get_client_sessions(
             }
         ).fetchall()
 
-    return [dict(row._mapping) for row in rows]
+    sessions = [dict(row._mapping) for row in rows]
+    for session in sessions:
+        if session.get("tool_name") == DECISION_STYLE_TOOL:
+            session["score_payload"], session["summary_payload"] = _decision_style_client_payloads(
+                session.get("score_payload"), session.get("summary_payload")
+            )
+    return sessions
 
 
 @app.get("/advisor-sessions")
