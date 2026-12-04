@@ -49,7 +49,10 @@ clients = Table(
     Column("invite_id", String, nullable=True, unique=True),
     Column("first_name", String, nullable=False),
     Column("last_name", String, nullable=False),
-    Column("email", String, nullable=False),
+    Column("email", String, nullable=True),
+    Column("client_access_enabled", Boolean, nullable=False, server_default="false"),
+    Column("invitation_sent_at", DateTime(timezone=True), nullable=True),
+    Column("first_login_at", DateTime(timezone=True), nullable=True),
     Column("is_active", Boolean, nullable=False, server_default="true"),
     Column("created_at", String, nullable=False),
 )
@@ -97,6 +100,19 @@ client_login_sessions = Table(
     Column("revoked_at", DateTime(timezone=True), nullable=True),
 )
 metadata.create_all(engine, tables=[advisors, auth_links, client_login_sessions])
+
+# Transactional migration: existing registered clients retain access.
+# The lock serializes migration across application workers.
+with engine.begin() as conn:
+    conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('whealthchat-client-access-v1'))"))
+    conn.execute(text("ALTER TABLE clients ALTER COLUMN email DROP NOT NULL"))
+    conn.execute(text("ALTER TABLE clients ADD COLUMN IF NOT EXISTS client_access_enabled boolean"))
+    conn.execute(text("UPDATE clients SET client_access_enabled = true WHERE client_access_enabled IS NULL"))
+    conn.execute(text("ALTER TABLE clients ALTER COLUMN client_access_enabled SET DEFAULT false"))
+    conn.execute(text("ALTER TABLE clients ALTER COLUMN client_access_enabled SET NOT NULL"))
+    conn.execute(text("ALTER TABLE clients ADD COLUMN IF NOT EXISTS invitation_sent_at timestamptz"))
+    conn.execute(text("ALTER TABLE clients ADD COLUMN IF NOT EXISTS first_login_at timestamptz"))
+
 
 app = FastAPI()
 
@@ -261,7 +277,7 @@ def get_current_client(request: Request, response: Response):
     with engine.begin() as conn:
         # Lock the row to serialize validation, renewal and logout.
         session = conn.execute(text("""
-            SELECT s.client_id, s.advisor_id, s.company_id, c.is_active
+            SELECT s.client_id, s.advisor_id, s.company_id, c.is_active, c.client_access_enabled
               FROM client_login_sessions s
               JOIN clients c ON c.id = s.client_id
                AND c.advisor_id = s.advisor_id AND c.company_id = s.company_id
@@ -269,7 +285,7 @@ def get_current_client(request: Request, response: Response):
                AND s.expires_at > :now
              FOR UPDATE OF s
         """), {"digest": digest, "now": now}).mappings().first()
-        if not session or not session["is_active"]:
+        if not session or not session["is_active"] or not session["client_access_enabled"]:
             raise HTTPException(status_code=401, detail="Client session expired or revoked")
         conn.execute(text("""
             UPDATE client_login_sessions
@@ -890,7 +906,12 @@ def get_advisor_clients(
     advisor_id = current_advisor["advisor_id"]
 
     query = """
-        SELECT id, company_id, advisor_id, first_name, last_name, email, is_active, created_at
+        SELECT id, company_id, advisor_id, first_name, last_name, email, is_active, created_at,
+               client_access_enabled, invitation_sent_at, first_login_at,
+               CASE WHEN first_login_at IS NOT NULL THEN 'access_activated'
+                    WHEN client_access_enabled AND invitation_sent_at IS NULL THEN 'access_activated'
+                    WHEN client_access_enabled THEN 'invitation_sent'
+                    ELSE 'not_invited' END AS invitation_status
         FROM clients
         WHERE company_id = :company_id
           AND advisor_id = :advisor_id
@@ -1176,59 +1197,137 @@ def _set_client_cookie(response: Response, client_id: str, advisor_id: str, comp
     _create_client_session(response, client_id, advisor_id, company_id)
 
 
+class AdvisorAddClient(BaseModel):
+    first_name: str = Field(min_length=1, max_length=100)
+    last_name: str = Field(default="", max_length=100)
+    email: EmailStr | None = None
+    send_invitation: bool = False
+
+
+class AdvisorInviteClient(BaseModel):
+    client_id: str = Field(min_length=1, max_length=100)
+    email: EmailStr | None = None
+
+
+def _client_email_lock(conn, advisor, email):
+    conn.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {
+        "key": "client:" + advisor["company_id"] + ":" + advisor["advisor_id"] + ":" + email
+    })
+
+
+def _find_email_client(conn, advisor, email):
+    return conn.execute(text("""
+        SELECT id, is_active FROM clients WHERE lower(email) = :email
+          AND company_id = :company_id AND advisor_id = :advisor_id
+        ORDER BY created_at LIMIT 1
+    """), {**advisor, "email": email}).mappings().first()
+
+
+def _add_advisor_client(payload, advisor, reuse_existing=False):
+    first = payload.first_name.strip()
+    last = payload.last_name.strip()
+    email = _normalize_email(str(payload.email)) if payload.email else None
+    if not first:
+        raise HTTPException(status_code=422, detail="Client name is required")
+    if getattr(payload, "send_invitation", False) and not email:
+        raise HTTPException(status_code=422, detail="Email is required to send an invitation")
+    with engine.begin() as conn:
+        if email:
+            _client_email_lock(conn, advisor, email)
+            existing = _find_email_client(conn, advisor, email)
+            if existing:
+                if reuse_existing and existing["is_active"]:
+                    return existing["id"]
+                raise HTTPException(status_code=409, detail="A client with this email already exists")
+        client_id = str(uuid.uuid4())
+        conn.execute(clients.insert().values(id=client_id,
+            company_id=advisor["company_id"], advisor_id=advisor["advisor_id"],
+            first_name=first, last_name=last, email=email, is_active=True,
+            client_access_enabled=False, created_at=datetime.now(timezone.utc).isoformat()))
+    return client_id
+
+
+def _invite_existing_client(client_id, advisor, supplied_email=None):
+    # Serialize invitations for a single client, and keep email identity stable.
+    with engine.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                     {"key": "invite-client:" + client_id})
+        client = conn.execute(text("""
+            SELECT id, email, client_access_enabled, first_login_at, invitation_sent_at
+              FROM clients WHERE id = :client_id AND advisor_id = :advisor_id
+                AND company_id = :company_id AND is_active = true
+        """), {**advisor, "client_id": client_id}).mappings().first()
+        if not client:
+            raise HTTPException(status_code=404, detail="Client not found")
+        email = _normalize_email(str(supplied_email)) if supplied_email else client["email"]
+        if not email:
+            raise HTTPException(status_code=422, detail="Email is required to invite this client")
+        if client["email"] and email != _normalize_email(client["email"]):
+            raise HTTPException(status_code=409, detail="Changing an existing client email is not supported here")
+        _client_email_lock(conn, advisor, email)
+        duplicate = conn.execute(text("""
+            SELECT 1 FROM clients WHERE lower(email) = :email AND id <> :client_id
+              AND company_id = :company_id AND advisor_id = :advisor_id LIMIT 1
+        """), {**advisor, "email": email, "client_id": client_id}).first()
+        if duplicate:
+            raise HTTPException(status_code=409, detail="Another client already uses this email")
+        now = datetime.now(timezone.utc)
+        if client["invitation_sent_at"] and client["invitation_sent_at"] > now - timedelta(seconds=60):
+            raise HTTPException(status_code=429, detail="An invitation was sent recently. Please wait a minute.")
+        recent = conn.execute(text("""
+            SELECT 1 FROM client_auth_links WHERE client_id = :client_id
+              AND created_at > :cutoff LIMIT 1
+        """), {"client_id": client_id, "cutoff": now - timedelta(seconds=60)}).first()
+        if recent:
+            raise HTTPException(status_code=429, detail="A link was sent recently. Please wait a minute.")
+        # Store the token and authorization in the same transaction. Failed email
+        # delivery rolls back both. A verification request waits for commit.
+        purpose = "login" if client["first_login_at"] or (client["client_access_enabled"] and not client["invitation_sent_at"]) else "invite"
+        raw = secrets.token_urlsafe(32)
+        ttl = timedelta(hours=INVITE_TTL_HOURS) if purpose == "invite" else timedelta(minutes=LOGIN_TTL_MINUTES)
+        conn.execute(auth_links.insert().values(id=str(uuid.uuid4()),
+            token_hash=hashlib.sha256(raw.encode()).hexdigest(), purpose=purpose,
+            email=email, company_id=advisor["company_id"], advisor_id=advisor["advisor_id"],
+            client_id=client_id, created_at=now, expires_at=now+ttl, consumed_at=None))
+        conn.execute(text("""
+            UPDATE clients SET email = :email, client_access_enabled = true,
+                invitation_sent_at = CASE WHEN client_access_enabled AND invitation_sent_at IS NULL
+                    THEN NULL ELSE :now END
+            WHERE id = :client_id AND advisor_id = :advisor_id AND company_id = :company_id
+        """), {**advisor, "email": email, "now": now, "client_id": client_id})
+        _send_auth_email(email, raw, purpose)
+    return {"ok": True, "client_id": client_id, "message": "Invitation email sent" if purpose == "invite" else "Sign-in link sent"}
+
+
+@app.post("/advisor-clients", status_code=201)
+def add_advisor_client(payload: AdvisorAddClient, current_advisor: dict = Depends(get_current_advisor)):
+    client_id = _add_advisor_client(payload, current_advisor)
+    result = {"ok": True, "client_id": client_id, "invitation_sent": False}
+    if payload.send_invitation:
+        try:
+            _invite_existing_client(client_id, current_advisor)
+            result["invitation_sent"] = True
+        except HTTPException as exc:
+            # Client creation succeeded independently; the advisor can retry.
+            result["invitation_error"] = exc.detail
+    return result
+
+
+@app.post("/advisor-clients/invite", status_code=202)
+def invite_advisor_client(payload: AdvisorInviteClient, current_advisor: dict = Depends(get_current_advisor)):
+    return _invite_existing_client(payload.client_id, current_advisor, payload.email)
+
+
 @app.post("/client-invitations", status_code=202)
-def send_client_invitation(payload: EmailClientInvite,
-                           current_advisor: dict = Depends(get_current_advisor)):
-    # Authenticate the advisor; only the server chooses firm and advisor IDs.
-    email = _normalize_email(str(payload.email))
-    with engine.connect() as conn:
-        # An existing client under the same advisor keeps their original client_id.
-        existing = conn.execute(text("""
-            SELECT id FROM clients WHERE lower(email) = :email
-              AND company_id = :company_id AND advisor_id = :advisor_id
-              AND is_active = true ORDER BY created_at LIMIT 1
-        """), {"email": email, "company_id": current_advisor["company_id"],
-               "advisor_id": current_advisor["advisor_id"]}).first()
-    if existing:
-        token = _new_link("login", email, current_advisor["company_id"],
-                          current_advisor["advisor_id"], client_id=existing.id)
-        _send_auth_email(email, token, "login")
-        return {"ok": True, "message": "Existing client sign-in link sent"}
-    token = _new_link("invite", email,
-                      current_advisor["company_id"], current_advisor["advisor_id"],
-                      payload.first_name.strip(), payload.last_name.strip())
-    _send_auth_email(email, token, "invite")
-    return {"ok": True, "message": "Invitation email sent"}
+def send_client_invitation(payload: EmailClientInvite, current_advisor: dict = Depends(get_current_advisor)):
+    # Compatibility with the existing advisor frontend.
+    client_id = _add_advisor_client(payload, current_advisor, reuse_existing=True)
+    return _invite_existing_client(client_id, current_advisor)
 
 
 @app.post("/advisor-clients/resend-invitation", status_code=202)
-def advisor_resend_invitation(payload: AdvisorResendInvitation,
-                              current_advisor: dict = Depends(get_current_advisor)):
-    # Select the recipient solely from the authenticated advisor's own records.
-    with engine.connect() as conn:
-        client = conn.execute(text("""
-            SELECT id, email FROM clients
-             WHERE id = :client_id AND advisor_id = :advisor_id
-               AND company_id = :company_id AND is_active = true
-        """), {"client_id": payload.client_id,
-                "advisor_id": current_advisor["advisor_id"],
-                "company_id": current_advisor["company_id"]}).mappings().first()
-        if not client:
-            raise HTTPException(status_code=404, detail="Client not found")
-        # Limit repeated email requests for this client; avoid rapid accidental resends.
-        recent = conn.execute(text("""
-            SELECT 1 FROM client_auth_links
-             WHERE client_id = :client_id AND purpose = 'login'
-               AND created_at > :cutoff LIMIT 1
-        """), {"client_id": client["id"],
-                "cutoff": datetime.now(timezone.utc) - timedelta(seconds=60)}).first()
-        if recent:
-            raise HTTPException(status_code=429,
-                                detail="A sign-in link was sent recently. Please wait a minute before resending.")
-    token = _new_link("login", client["email"], current_advisor["company_id"],
-                      current_advisor["advisor_id"], client_id=client["id"])
-    _send_auth_email(client["email"], token, "login")
-    return {"ok": True, "message": "Sign-in link sent"}
+def advisor_resend_invitation(payload: AdvisorResendInvitation, current_advisor: dict = Depends(get_current_advisor)):
+    return _invite_existing_client(payload.client_id, current_advisor)
 
 
 @app.post("/client-auth/request-link", status_code=202)
@@ -1240,7 +1339,7 @@ def request_client_sign_in(payload: ClientLoginRequest):
             SELECT c.id, c.advisor_id, c.company_id, c.first_name, c.last_name,
                    c.created_at, a.email AS advisor_email
               FROM clients c LEFT JOIN advisors a ON a.id = c.advisor_id
-             WHERE lower(c.email) = :email AND c.is_active = true
+             WHERE lower(c.email) = :email AND c.is_active = true AND c.client_access_enabled = true
              ORDER BY c.created_at, c.id
         """), {"email": email}).fetchall()
     # Basic per-email throttling. Also enforce IP-based throttling at the edge
@@ -1287,7 +1386,17 @@ def verify_client_link(payload: ClientLinkVerify, response: Response):
         if not link:
             raise HTTPException(status_code=401, detail="Link expired or already used")
 
-        if link["purpose"] == "invite":
+        if link["client_id"]:
+            client_id = link["client_id"]
+            active = conn.execute(text("""
+                SELECT 1 FROM clients WHERE id = :id AND company_id = :company_id
+                  AND advisor_id = :advisor_id AND is_active = true
+                  AND client_access_enabled = true AND lower(email) = :email
+            """), {"id": client_id, "company_id": link["company_id"],
+                   "advisor_id": link["advisor_id"], "email": link["email"]}).first()
+            if not active:
+                raise HTTPException(status_code=403, detail="Client access is inactive")
+        elif link["purpose"] == "invite":
             # Serialize registration for this advisor and email. FOR UPDATE on
             # an existing row alone cannot lock the absence of a client record.
             conn.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {
@@ -1296,36 +1405,34 @@ def verify_client_link(payload: ClientLinkVerify, response: Response):
             # Email ownership is proved by receiving the invitation in that inbox.
             # Reuse an existing identity for this advisor rather than duplicate it.
             existing = conn.execute(text("""
-                SELECT id, is_active FROM clients
+                SELECT id, is_active, client_access_enabled FROM clients
                  WHERE lower(email) = :email AND company_id = :company_id
                    AND advisor_id = :advisor_id
                  ORDER BY created_at LIMIT 1 FOR UPDATE
             """), {"email": link["email"], "company_id": link["company_id"],
                    "advisor_id": link["advisor_id"]}).mappings().first()
             if existing:
-                if not existing["is_active"]:
+                if not existing["is_active"] or not existing["client_access_enabled"]:
                     raise HTTPException(status_code=403, detail="Client access is inactive")
                 client_id = existing["id"]
             else:
                 client_id = str(uuid.uuid4())
                 conn.execute(text("""
                     INSERT INTO clients (id, company_id, advisor_id, first_name, last_name,
-                                         email, is_active, created_at)
+                                         email, is_active, created_at, client_access_enabled)
                     VALUES (:id, :company_id, :advisor_id, :first_name, :last_name,
-                            :email, true, :created_at)
+                            :email, true, :created_at, true)
                 """), {"id": client_id, "company_id": link["company_id"],
                        "advisor_id": link["advisor_id"],
                        "first_name": link["first_name"], "last_name": link["last_name"],
                        "email": link["email"], "created_at": now.isoformat()})
         else:
-            client_id = link["client_id"]
-            active = conn.execute(text("""
-                SELECT 1 FROM clients WHERE id = :id AND company_id = :company_id
-                  AND advisor_id = :advisor_id AND is_active = true
-            """), {"id": client_id, "company_id": link["company_id"],
-                   "advisor_id": link["advisor_id"]}).first()
-            if not active:
-                raise HTTPException(status_code=403, detail="Client access is inactive")
+            raise HTTPException(status_code=401, detail="Invalid sign-in link")
+        conn.execute(text("""
+            UPDATE clients SET first_login_at = COALESCE(first_login_at, :now)
+            WHERE id = :id AND advisor_id = :advisor_id AND company_id = :company_id
+        """), {"now": now, "id": client_id, "advisor_id": link["advisor_id"],
+               "company_id": link["company_id"]})
 
     _set_client_cookie(response, client_id, link["advisor_id"], link["company_id"])
     return {"ok": True, "client_id": client_id,
