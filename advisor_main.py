@@ -15,7 +15,7 @@ from urllib.request import Request as UrlRequest, urlopen
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from pydantic import EmailStr, Field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from fastapi import FastAPI, Header, HTTPException, Depends, Request, Response
 
 
@@ -112,6 +112,14 @@ with engine.begin() as conn:
     conn.execute(text("ALTER TABLE clients ALTER COLUMN client_access_enabled SET NOT NULL"))
     conn.execute(text("ALTER TABLE clients ADD COLUMN IF NOT EXISTS invitation_sent_at timestamptz"))
     conn.execute(text("ALTER TABLE clients ADD COLUMN IF NOT EXISTS first_login_at timestamptz"))
+    conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS advisor_client_profiles (
+            client_id varchar PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE,
+            profile jsonb NOT NULL DEFAULT '{}'::jsonb,
+            updated_at timestamptz NOT NULL DEFAULT now()
+        )
+    """))
+
 
 
 app = FastAPI()
@@ -1466,3 +1474,57 @@ def client_logout(request: Request, response: Response):
             """), {"now": datetime.now(timezone.utc), "digest": digest})
     response.delete_cookie("client_access_token", path="/", secure=True, httponly=True, samesite="lax")
     return {"ok": True}
+
+
+# Advisor-only client profile. Identity and invitation email are managed separately.
+class AdvisorClientProfile(BaseModel):
+    date_of_birth: date | None = None
+    marital_status: str = Field(default="", max_length=100)
+    spouse_partner: str = Field(default="", max_length=500)
+    family: str = Field(default="", max_length=4000)
+    occupation: str = Field(default="", max_length=500)
+    employment_status: str = Field(default="", max_length=100)
+    notes: str = Field(default="", max_length=8000)
+
+    class Config:
+        extra = "forbid"
+
+
+def _require_profile_client(conn, client_id, advisor, lock=False):
+    query = """SELECT id FROM clients WHERE id = :client_id
+        AND advisor_id = :advisor_id AND company_id = :company_id
+        AND is_active = true"""
+    if lock:
+        query += " FOR UPDATE"
+    if not conn.execute(text(query), {**advisor, "client_id": client_id}).first():
+        raise HTTPException(status_code=404, detail="Client not found")
+
+
+@app.get("/advisor-clients/{client_id}/profile")
+def read_advisor_client_profile(client_id: str, response: Response,
+                                current_advisor: dict = Depends(get_current_advisor)):
+    response.headers["Cache-Control"] = "no-store"
+    with engine.connect() as conn:
+        _require_profile_client(conn, client_id, current_advisor)
+        row = conn.execute(text("""SELECT profile, updated_at FROM advisor_client_profiles
+            WHERE client_id = :client_id"""), {"client_id": client_id}).mappings().first()
+    return {"profile": row["profile"] if row else {},
+            "updated_at": row["updated_at"] if row else None}
+
+
+@app.put("/advisor-clients/{client_id}/profile")
+def save_advisor_client_profile(client_id: str, payload: AdvisorClientProfile,
+                                response: Response,
+                                current_advisor: dict = Depends(get_current_advisor)):
+    response.headers["Cache-Control"] = "no-store"
+    if payload.date_of_birth and payload.date_of_birth > date.today():
+        raise HTTPException(status_code=422, detail="Date of birth cannot be in the future")
+    profile = json.loads(payload.json())
+    profile = {k: v.strip() if isinstance(v, str) else v for k, v in profile.items()}
+    with engine.begin() as conn:
+        _require_profile_client(conn, client_id, current_advisor, lock=True)
+        row = conn.execute(text("""INSERT INTO advisor_client_profiles (client_id, profile, updated_at)
+            VALUES (:client_id, CAST(:profile AS jsonb), now())
+            ON CONFLICT (client_id) DO UPDATE SET profile = EXCLUDED.profile, updated_at = now()
+            RETURNING updated_at"""), {"client_id": client_id, "profile": json.dumps(profile)}).mappings().one()
+    return {"ok": True, "profile": profile, "updated_at": row["updated_at"]}
