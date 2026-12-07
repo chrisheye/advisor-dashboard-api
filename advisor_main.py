@@ -120,6 +120,17 @@ with engine.begin() as conn:
         )
     """))
 
+    conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS advisor_client_meeting_notes (
+            id varchar PRIMARY KEY,
+            client_id varchar NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+            meeting_date date NOT NULL,
+            notes text NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+        )
+    """))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS advisor_meeting_notes_client_date_idx ON advisor_client_meeting_notes (client_id, meeting_date DESC, created_at DESC)"))
 
 
 app = FastAPI()
@@ -1528,3 +1539,77 @@ def save_advisor_client_profile(client_id: str, payload: AdvisorClientProfile,
             ON CONFLICT (client_id) DO UPDATE SET profile = EXCLUDED.profile, updated_at = now()
             RETURNING updated_at"""), {"client_id": client_id, "profile": json.dumps(profile)}).mappings().one()
     return {"ok": True, "profile": profile, "updated_at": row["updated_at"]}
+
+
+# Meeting notes are advisor-only and deliberately excluded from client APIs.
+class AdvisorMeetingNote(BaseModel):
+    meeting_date: date
+    notes: str = Field(min_length=1, max_length=20000)
+
+    class Config:
+        extra = "forbid"
+
+
+def _meeting_note_values(payload):
+    notes = payload.notes.strip()
+    if not notes:
+        raise HTTPException(status_code=422, detail="Meeting notes cannot be blank")
+    return {"meeting_date": payload.meeting_date, "notes": notes}
+
+
+@app.get("/advisor-clients/{client_id}/meeting-notes")
+def list_meeting_notes(client_id: str, response: Response,
+                       current_advisor: dict = Depends(get_current_advisor)):
+    response.headers["Cache-Control"] = "no-store"
+    with engine.begin() as conn:
+        _require_profile_client(conn, client_id, current_advisor, lock=True)
+        rows = conn.execute(text("""SELECT id, meeting_date, notes, created_at, updated_at
+            FROM advisor_client_meeting_notes WHERE client_id = :client_id
+            ORDER BY meeting_date DESC, created_at DESC, id DESC"""),
+            {"client_id": client_id}).mappings().all()
+    return {"notes": [dict(row) for row in rows]}
+
+
+@app.post("/advisor-clients/{client_id}/meeting-notes", status_code=201)
+def add_meeting_note(client_id: str, payload: AdvisorMeetingNote, response: Response,
+                     current_advisor: dict = Depends(get_current_advisor)):
+    response.headers["Cache-Control"] = "no-store"
+    values = _meeting_note_values(payload)
+    with engine.begin() as conn:
+        _require_profile_client(conn, client_id, current_advisor, lock=True)
+        row = conn.execute(text("""INSERT INTO advisor_client_meeting_notes
+            (id, client_id, meeting_date, notes) VALUES (:id, :client_id, :meeting_date, :notes)
+            RETURNING id, meeting_date, notes, created_at, updated_at"""),
+            {**values, "id": str(uuid.uuid4()), "client_id": client_id}).mappings().one()
+    return {"ok": True, "note": dict(row)}
+
+
+@app.put("/advisor-clients/{client_id}/meeting-notes/{note_id}")
+def edit_meeting_note(client_id: str, note_id: str, payload: AdvisorMeetingNote, response: Response,
+                      current_advisor: dict = Depends(get_current_advisor)):
+    response.headers["Cache-Control"] = "no-store"
+    values = _meeting_note_values(payload)
+    with engine.begin() as conn:
+        _require_profile_client(conn, client_id, current_advisor, lock=True)
+        row = conn.execute(text("""UPDATE advisor_client_meeting_notes
+            SET meeting_date = :meeting_date, notes = :notes, updated_at = now()
+            WHERE id = :id AND client_id = :client_id
+            RETURNING id, meeting_date, notes, created_at, updated_at"""),
+            {**values, "id": note_id, "client_id": client_id}).mappings().first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Meeting note not found")
+    return {"ok": True, "note": dict(row)}
+
+
+@app.delete("/advisor-clients/{client_id}/meeting-notes/{note_id}")
+def delete_meeting_note(client_id: str, note_id: str, response: Response,
+                        current_advisor: dict = Depends(get_current_advisor)):
+    response.headers["Cache-Control"] = "no-store"
+    with engine.begin() as conn:
+        _require_profile_client(conn, client_id, current_advisor, lock=True)
+        row = conn.execute(text("""DELETE FROM advisor_client_meeting_notes
+            WHERE id = :id AND client_id = :client_id RETURNING id"""),
+            {"id": note_id, "client_id": client_id}).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Meeting note not found")
+    return {"ok": True}
