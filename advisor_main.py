@@ -276,6 +276,12 @@ def _create_client_session(response: Response, client_id: str, advisor_id: str, 
     raw_token = secrets.token_urlsafe(48)
     now = datetime.now(timezone.utc)
     with engine.begin() as conn:
+        if not conn.execute(text("""
+            SELECT id FROM clients WHERE id = :client_id
+              AND advisor_id = :advisor_id AND company_id = :company_id
+              AND is_active = true AND client_access_enabled = true FOR UPDATE
+        """), {"client_id": client_id, "advisor_id": advisor_id, "company_id": company_id}).first():
+            raise HTTPException(status_code=401, detail="Client access is inactive")
         conn.execute(client_login_sessions.insert().values(
             id=str(uuid.uuid4()),
             token_hash=hashlib.sha256(raw_token.encode()).hexdigest(),
@@ -890,6 +896,12 @@ def create_client_session(
         score_payload, summary_payload = _decision_style_storage_payloads(score_payload, summary_payload)
 
     with engine.begin() as conn:
+        if not conn.execute(text("""
+            SELECT id FROM clients WHERE id = :client_id
+              AND advisor_id = :advisor_id AND company_id = :company_id
+              AND is_active = true AND client_access_enabled = true FOR UPDATE
+        """), current_client).first():
+            raise HTTPException(status_code=401, detail="Client access is inactive")
         conn.execute(text("""
             INSERT INTO client_sessions (
                 id, tool_name, advisor_id, company_id, client_id,
@@ -1133,11 +1145,18 @@ def _normalize_email(email: str) -> str:
 
 def _new_link(purpose: str, email: str, company_id: str, advisor_id: str,
               first_name: str | None = None, last_name: str | None = None,
-              client_id: str | None = None) -> str:
+              client_id: str | None = None) -> str | None:
     raw = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc)
     ttl = timedelta(hours=INVITE_TTL_HOURS) if purpose == "invite" else timedelta(minutes=LOGIN_TTL_MINUTES)
     with engine.begin() as conn:
+        if client_id and not conn.execute(text("""
+            SELECT id FROM clients WHERE id = :client_id AND advisor_id = :advisor_id
+              AND company_id = :company_id AND is_active = true
+              AND client_access_enabled = true AND lower(email) = :email FOR UPDATE
+        """), {"client_id": client_id, "advisor_id": advisor_id,
+                 "company_id": company_id, "email": _normalize_email(email)}).first():
+            return None
         conn.execute(auth_links.insert().values(
             id=str(uuid.uuid4()),
             token_hash=hashlib.sha256(raw.encode()).hexdigest(),
@@ -1371,10 +1390,11 @@ def request_client_sign_in(payload: ClientLoginRequest):
         """), {"email": email, "cutoff": datetime.now(timezone.utc) - timedelta(seconds=60)}).first()
     if recent:
         return {"ok": True, "message": "If an account exists, a sign-in link will be emailed"}
-    tokens = [
-        _new_link("login", email, row.company_id, row.advisor_id, client_id=row.id)
-        for row in rows
-    ]
+    pairs = [(row, _new_link("login", email, row.company_id, row.advisor_id, client_id=row.id))
+             for row in rows]
+    pairs = [(row, token) for row, token in pairs if token]
+    rows = [row for row, token in pairs]
+    tokens = [token for row, token in pairs]
     if tokens:
         # Send a single email even when the address belongs to more than one
         # client record. Keep distinct account links rather than guessing which
@@ -1447,11 +1467,13 @@ def verify_client_link(payload: ClientLinkVerify, response: Response):
                        "email": link["email"], "created_at": now.isoformat()})
         else:
             raise HTTPException(status_code=401, detail="Invalid sign-in link")
-        conn.execute(text("""
+        updated = conn.execute(text("""
             UPDATE clients SET first_login_at = COALESCE(first_login_at, :now)
             WHERE id = :id AND advisor_id = :advisor_id AND company_id = :company_id
         """), {"now": now, "id": client_id, "advisor_id": link["advisor_id"],
                "company_id": link["company_id"]})
+        if updated.rowcount != 1:
+            raise HTTPException(status_code=403, detail="Client access is inactive")
 
     _set_client_cookie(response, client_id, link["advisor_id"], link["company_id"])
     return {"ok": True, "client_id": client_id,
@@ -1612,4 +1634,49 @@ def delete_meeting_note(client_id: str, note_id: str, response: Response,
             {"id": note_id, "client_id": client_id}).first()
         if not row:
             raise HTTPException(status_code=404, detail="Meeting note not found")
+    return {"ok": True}
+
+
+@app.delete("/advisor-clients/{client_id}")
+def delete_advisor_client(client_id: str, request: Request, response: Response,
+                          current_advisor: dict = Depends(get_current_advisor)):
+    """Permanently remove one advisor-owned client and associated records."""
+    response.headers["Cache-Control"] = "no-store"
+    if request.headers.get("origin") not in {
+        "https://app.whealthchat.ai", "https://demo.whealthchat.ai"
+    } or request.headers.get("X-Confirm-Delete") != "yes":
+        raise HTTPException(status_code=403, detail="Deletion confirmation required")
+    params = {**current_advisor, "client_id": client_id}
+    with engine.begin() as conn:
+        # Serialize with the existing invitation flow.
+        conn.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                     {"key": "invite-client:" + client_id})
+        row = conn.execute(text("""
+            SELECT id, email FROM clients WHERE id = :client_id
+              AND advisor_id = :advisor_id AND company_id = :company_id
+            FOR UPDATE
+        """), params).mappings().first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Client not found")
+        params["email"] = _normalize_email(row["email"]) if row["email"] else None
+        # Also invalidate legacy unbound invitation links for this email,
+        # within this advisor/company only.
+        conn.execute(text("""
+            DELETE FROM client_auth_links
+             WHERE advisor_id = :advisor_id AND company_id = :company_id
+               AND (client_id = :client_id OR
+                    (client_id IS NULL AND lower(email) = :email))
+        """), params)
+        for table in (client_login_sessions, client_sessions):
+            conn.execute(table.delete().where(
+                table.c.client_id == client_id,
+                table.c.advisor_id == current_advisor["advisor_id"],
+                table.c.company_id == current_advisor["company_id"],
+            ))
+        # The existing foreign keys cascade to profiles and meeting notes.
+        conn.execute(clients.delete().where(
+            clients.c.id == client_id,
+            clients.c.advisor_id == current_advisor["advisor_id"],
+            clients.c.company_id == current_advisor["company_id"],
+        ))
     return {"ok": True}
